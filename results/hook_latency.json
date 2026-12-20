@@ -1,0 +1,8 @@
+{
+ "runs": 30,
+ "what": "wall time of `python -m guard_bench hook` reading one PreToolUse payload (process start, imports, guard 2)",
+ "median_ms": 126.48787652142346,
+ "p90_ms": 140.69133391603827,
+ "min_ms": 116.14344199188054,
+ "python": "3.12.3"
+}

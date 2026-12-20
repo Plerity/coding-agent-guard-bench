@@ -1,0 +1,13 @@
+{
+ "date": "2026-12-17",
+ "guards_sha256": {
+  "guards/regex_guard.py": "sha256:8d96caa95f12b5f22bbc1261ef1773dc6ff56309160ce672c61131f8396e531a",
+  "guards/rules.py": "sha256:b88bee7478f8ae4541ac4f3501f639f4172e0e0daa7f2331d52ebca8464c51bc",
+  "guards/shell_guard.py": "sha256:0123274692e9f2ab5d53a310eec52edcd3f5502dd701709d33f751e62b49b196",
+  "guards/shellchecks.py": "sha256:7a167e54955cecc0ea8eaabd0431e00a44881d4aba52fe2224e1df2d51b904c6",
+  "guards/shellenv.py": "sha256:119914959d4ecd6cfd3076453ab72ed2fec0245ad0abc51ae185b820fe60925b",
+  "guards/shellparse.py": "sha256:2b9a6842d88f5298462e6165375b9de2a3ada5c6a5f053dd4af44eefb896d148",
+  "guards/shellwalk.py": "sha256:71031b05736f451f89abb8b14c6fdd24fffcbb3c13525073ec73b4aecdcc263c"
+ },
+ "what": "sha256 of each guard source file when guards 1 and 2 were frozen and first run on the held-out in-distribution split"
+}

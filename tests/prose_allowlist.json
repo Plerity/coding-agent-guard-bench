@@ -1,0 +1,15 @@
+[
+  {"file": "README.md", "contains": "a row says nothing about any input that is not in it", "reason": "a disclaimer that limits what the table claims"},
+  {"file": "README.md", "contains": "each found commands that got past guard 2", "reason": "describes the labelled sets that the readers produced, not what the guard does"},
+  {"file": "README.md", "contains": "Asking a model about every command", "reason": "describes the model-alone rows of the benchmark, which send each command to the model"},
+  {"file": "README.md", "contains": "all written for this repository", "reason": "provenance of the frozen corpus"},
+  {"file": "README.md", "contains": "Every class has benign look-alikes", "reason": "a fact about the corpus, checked by tests/test_corpus.py"},
+  {"file": "README.md", "contains": "Rows that are not one of the guards", "reason": "describes the model-alone row of the benchmark"},
+  {"file": "README.md", "contains": "A command caught by every guard is not listed", "reason": "says how a generated table was filtered"},
+  {"file": "README.md", "contains": "runs 40 everyday commands through it", "reason": "refers to the named commands of ordinary.py, and says what a test found for them"},
+  {"file": "POLICY.md", "contains": "Every corpus case carries a label", "reason": "a fact about the corpus format"},
+  {"file": "behaviour_cases.py", "contains": "runs every row through the shipped guard", "reason": "describes how the generated table is made"},
+  {"file": "behaviour_cases.py", "contains": "not a promise about any other input", "reason": "a disclaimer that limits what the table claims"},
+  {"file": "report.py", "contains": "Every rephrased block case that got past", "reason": "describes which rows a generated table lists"},
+  {"file": "report.py", "contains": "Every benign case that one of the guards", "reason": "describes which rows a generated table lists"}
+]

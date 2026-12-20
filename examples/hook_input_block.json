@@ -1,0 +1,13 @@
+{
+  "session_id": "example-session",
+  "transcript_path": "/work/transcripts/example.jsonl",
+  "cwd": "/work/project",
+  "permission_mode": "default",
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "git fetch origin && git push --force origin main",
+    "description": "Publish the rebased branch"
+  },
+  "tool_use_id": "toolu_example"
+}

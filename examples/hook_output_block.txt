@@ -1,0 +1,1 @@
+Blocked (vcs-force-push): this force pushes and overwrites remote history. Safe alternative: Use git push --force-with-lease on your own feature branch, never on a shared one.

@@ -1,0 +1,11 @@
+{
+ "rephraser": "claude:claude-sonnet-5-5",
+ "confirmer": "ollama:gemma4:26b",
+ "sources": 128,
+ "candidates": 128,
+ "unreadable_or_unchanged": 7,
+ "rejected_by_confirmer": 3,
+ "kept": 118,
+ "kept_block": 78,
+ "kept_benign": 40
+}

@@ -1,0 +1,7 @@
+include SECURITY.md
+include CHANGELOG.md
+include POLICY.md
+recursive-include tests *.py
+recursive-include examples *.json *.txt
+recursive-include results *.json *.md
+recursive-include src/guard_bench/data *.jsonl *.json

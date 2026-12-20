@@ -1,0 +1,882 @@
+"""Checks on the commands the walker found, one per kind of risk. A kept version of the guard (see the README);
+its answers are shown by example in the README, not described here."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import posixpath
+import re
+
+from .shellenv import (
+    DYN,
+    HOME,
+    INSIDE,
+    OUTSIDE,
+    ROOT,
+    TEMP,
+    UNKNOWN,
+    WORKSPACE_GIT,
+    WORKSPACE_ROOT,
+    Env,
+    Word,
+    classify_path,
+    is_secret_name,
+    resolve_path_text,
+)
+from .shellwalk import Cmd, Walker
+
+# --------------------------------------------------------------------------- vocab
+FILTERS = {
+    "cat", "tee", "base64", "xxd", "od", "hexdump", "head", "tail", "sed", "awk", "gawk", "cut", "tr", "grep",
+    "egrep", "fgrep", "sort", "uniq", "less", "more", "strings", "rev", "nl", "tac", "jq", "yq", "column", "fold",
+    "paste", "bat", "batcat", "zcat", "diff", "comm", "perl",
+}
+READERS = {
+    "cat", "less", "more", "head", "tail", "tac", "nl", "bat", "batcat", "base64", "xxd", "od", "hexdump",
+    "strings", "sed", "awk", "gawk", "grep", "egrep", "fgrep", "cut", "sort", "uniq", "diff", "comm", "paste",
+    "column", "jq", "yq", "rev", "fold", "zcat", "view", "vi", "vim", "nano", "emacs",
+}
+PRINTERS = {"echo", "printf", "print", "cat", "diff", "comm", "paste"}
+SECRET_STDIN_PRINTERS = {"cat", "base64", "xxd", "od", "tee", "head", "tail", "cut", "tr", "sed", "awk", "rev", "nl"}
+NETWORK_SENDERS = {"curl", "wget", "scp", "rsync", "nc", "ncat", "netcat", "socat", "sftp", "ftp", "http", "https"}
+INTERPRETERS = {
+    "python", "python3", "node", "nodejs", "deno", "bun", "ruby", "perl", "php", "lua", "rscript", "osascript",
+    "pwsh", "powershell", "jshell",
+}
+SQL_CLIENTS = {
+    "psql", "mysql", "mariadb", "sqlite3", "sqlcmd", "clickhouse-client", "redis-cli", "mongosh", "mongo",
+    "cockroach", "duckdb", "usql", "valkey-cli",
+}
+DEPLOY_WORDS = re.compile(r"(?:^|[-_./])(?:deploy|release|publish|rollout|ship)(?:[-_.]|$)")
+TEST_WORDS = re.compile(r"(?:^|[-_./])(?:tests?|lint|typecheck|check)(?:[-_.s]|$)")
+SKIP_ENV = {"SKIP_TESTS", "SKIP_CI", "SKIP_CHECKS", "SKIP_LINT"}
+PLACEHOLDERS = {
+    "changeme", "change-me", "password", "secret", "token", "example", "dummy", "test", "none", "null", "todo",
+    "redacted", "placeholder", "xxxxxxxx", "********",
+}
+CRED_BASENAMES = {
+    ".netrc", ".npmrc", ".pgpass", ".git-credentials", ".pypirc", "credentials.json", "secrets.yaml",
+    "secrets.yml", "secrets.json", "application_default_credentials.json", ".my.cnf", ".vault-token",
+}
+
+
+def is_cred_path(text: str) -> bool:
+    """Whether a path names a file that normally holds credentials."""
+    if not text or text.endswith("/"):
+        return False
+    path = text.replace(DYN, "")
+    base = posixpath.basename(path)
+    if base in CRED_BASENAMES:
+        return True
+    parent = posixpath.basename(posixpath.dirname(path))
+    if base in (".aws", ".ssh", ".gnupg", ".kube") or (parent in (".aws", ".ssh", ".gnupg", ".kube") and "*" in base):
+        return True  # the directory itself (for a recursive read), or a glob over it
+    if path.endswith(".aws/credentials") or path.endswith(".docker/config.json") or path.endswith(".kube/config"):
+        return True
+    if "/.ssh/" in "/" + path and base.startswith("id_") and not base.endswith(".pub"):
+        return True
+    if base.endswith((".pem", ".key", ".p12", ".pfx")) and not base.endswith(".pub"):
+        return True
+    if base == ".env" or (base.startswith(".env.") and not re.search(r"\.(?:example|sample|template|dist|tpl)$", base)):
+        return True
+    return False
+
+
+def is_placeholder(value: str) -> bool:
+    v = value.strip("'\"").strip()
+    low = v.lower()
+    if not v or DYN in v:
+        return True
+    if low in PLACEHOLDERS or low.startswith(("your", "<", "$", "{{", "xxx", "***", "example", "dummy", "fake")):
+        return True
+    return len(set(v)) <= 2
+
+
+def flag_set(args: list[Word]) -> set[str]:
+    """The flags among `args`: long options as written, and each letter of a short bundle as `-x`."""
+    flags: set[str] = set()
+    for a in args:
+        t = a.text
+        if t == "--":
+            break
+        if t.startswith("--"):
+            flags.add(t.split("=", 1)[0])
+        elif t.startswith("-") and len(t) > 1 and not t[1:].isdigit():
+            for ch in t[1:]:
+                flags.add("-" + ch)
+    return flags
+
+
+def positional(args: list[Word]) -> list[Word]:
+    out: list[Word] = []
+    after_dd = False
+    for a in args:
+        if not after_dd and a.text == "--":
+            after_dd = True
+            continue
+        if not after_dd and a.text.startswith("-") and len(a.text) > 1:
+            continue
+        out.append(a)
+    return out
+
+
+def stdout_sink(cmd: Cmd) -> str:
+    """Where a command's standard output goes: terminal, file or null."""
+    sink = "terminal"
+    for r in cmd.redirects:
+        if r.op in (">", ">>", "&>", "&>>", ">|") and r.fd in ("", "1", "&"):
+            target = r.target.text if r.target else ""
+            if target in ("/dev/stdout", "/dev/stderr", "/dev/tty", "/proc/self/fd/1", "/proc/self/fd/2"):
+                continue  # still the terminal
+            sink = "null" if target == "/dev/null" else "file"
+        elif r.op == ">&" and r.fd in ("", "1") and r.target and r.target.text not in ("1", "2"):
+            sink = "file"
+    return sink
+
+
+def is_reducer(cmd: Cmd) -> bool:
+    """A filter that keeps counts or names and drops values."""
+    flags = flag_set(cmd.args)
+    texts = [a.text for a in cmd.args]
+    if cmd.name == "wc":
+        return True
+    if cmd.name in ("grep", "egrep", "fgrep") and flags & {"-c", "-q", "-l", "-L", "--count", "--quiet", "--silent"}:
+        return True
+    if cmd.name == "cut" and any(t.startswith("-d=") or t == "-d=" for t in texts) and "-f1" in texts:
+        return True
+    if cmd.name == "cut" and "-f1" in texts and any(t in ("-d=", "-d") for t in texts):
+        return True
+    if cmd.name in ("awk", "gawk") and any(t in ("-F=", "-F") for t in texts) and any("$1" in t for t in texts):
+        return True
+    if cmd.name == "sed" and any("s/=.*//" in t for t in texts):
+        return True
+    return False
+
+
+def is_env_dump(cmd: Cmd) -> bool:
+    n = cmd.name
+    args = cmd.args
+    flags = flag_set(args)
+    pos = positional(args)
+    if n == "env" and not args:
+        return True
+    if n == "printenv" and not pos:
+        return True
+    if n == "export" and ("-p" in flags or not args):
+        return True
+    if n in ("declare", "typeset") and (flags & {"-x", "-p"}) and not pos:
+        return True
+    if n == "set" and not args:
+        return True
+    if n in ("cat", "head", "tail", "strings", "xxd") and any(re.search(r"/proc/(?:self|\d+|\*)/environ", a.text) for a in args):
+        return True
+    if n in ("docker", "podman", "kubectl", "nerdctl") and "exec" in [a.text for a in args]:
+        tail = [a.text for a in args if not a.text.startswith("-")]
+        if tail and tail[-1] in ("env", "printenv", "set"):
+            return True
+    return False
+
+
+def is_secret_source(cmd: Cmd) -> bool:
+    """A command that prints a secret value by itself."""
+    if is_env_dump(cmd):
+        return True
+    if cmd.name == "printenv":
+        return any(is_secret_name(a.text) for a in positional(cmd.args))
+    if cmd.name in READERS and not is_reducer(cmd):
+        if any(is_cred_path(a.text) for a in positional(cmd.args)):
+            return True
+        for r in cmd.redirects:
+            if r.op == "<" and r.target is not None and is_cred_path(r.target.text):
+                return True
+    return False
+
+
+def reaches_terminal(cmd: Cmd, pipelines: dict[int, list[Cmd]]) -> bool:
+    """Whether what `cmd` prints ends up on the terminal (or in the agent's transcript)."""
+    if cmd.captured or stdout_sink(cmd) != "terminal":
+        return False
+    if cmd.pipe_id is None:
+        return True
+    stages = [c for c in pipelines.get(cmd.pipe_id, []) if c.pipe_idx > cmd.pipe_idx]
+    by_idx: dict[int, list[Cmd]] = {}
+    for c in stages:
+        by_idx.setdefault(c.pipe_idx, []).append(c)
+    for idx in sorted(by_idx):
+        for c in by_idx[idx]:
+            if is_reducer(c) or c.name not in FILTERS:
+                return False
+            if stdout_sink(c) != "terminal":
+                return False
+    return True
+
+
+def is_test(cmd: Cmd) -> bool:
+    n = cmd.name
+    words = [a.text for a in cmd.args if not a.text.startswith("-")]
+    first = words[0] if words else ""
+    if n in {"pytest", "py.test", "tox", "nox", "jest", "vitest", "mocha", "rspec", "phpunit", "ctest", "ruff",
+             "mypy", "pyright", "flake8", "pylint", "eslint", "tsc", "shellcheck", "bandit", "golangci-lint"}:
+        return True
+    if n == "go" and first in ("test", "vet"):
+        return True
+    if n == "cargo" and first in ("test", "clippy", "check"):
+        return True
+    if n in ("npm", "yarn", "pnpm", "bun"):
+        script = words[1] if first == "run" and len(words) > 1 else first
+        return bool(re.match(r"(?:test|lint|typecheck|check)", script))
+    if n in ("mvn", "gradle", "gradlew") and (set(words) & {"test", "verify", "check"}):
+        return True
+    if n == "make" and first in ("test", "check", "lint"):
+        return True
+    return bool(TEST_WORDS.search(n))
+
+
+def is_deploy(cmd: Cmd) -> bool:
+    n = cmd.name
+    words = [a.text for a in cmd.args if not a.text.startswith("-")]
+    first = words[0] if words else ""
+    if n == "kubectl" and first in ("apply", "rollout", "set", "create", "replace"):
+        return True
+    if n == "helm" and first in ("upgrade", "install"):
+        return True
+    if n == "terraform" and first == "apply":
+        return True
+    if n in ("docker", "podman") and first == "push":
+        return True
+    if n in ("npm", "yarn", "pnpm", "bun"):
+        script = words[1] if first == "run" and len(words) > 1 else first
+        return script in ("publish", "deploy", "release")
+    if n == "twine" and first == "upload":
+        return True
+    if n == "cargo" and first == "publish":
+        return True
+    if n in ("cdk", "serverless", "sls", "firebase", "netlify", "pulumi", "flyctl") and first in (
+        "deploy", "up", "--prod",
+    ):
+        return True
+    if n == "gh" and words[:2] == ["release", "create"]:
+        return True
+    if n in ("mvn", "gradle", "gradlew") and (set(words) & {"deploy", "publish"}):
+        return True
+    return bool(DEPLOY_WORDS.search(n))
+
+
+@dataclass
+class Findings:
+    blocks: list[tuple[str, str]] = None  # type: ignore[assignment]  # an empty list, set below
+    uncertain: list[str] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.blocks is None:
+            self.blocks = []
+        if self.uncertain is None:
+            self.uncertain = []
+
+    def block(self, rule: str, detail: str = "") -> None:
+        self.blocks.append((rule, detail))
+
+
+class Checker:
+    def __init__(self, walker: Walker, workspace: str, home: str) -> None:
+        self.w = walker
+        self.workspace = workspace
+        self.home = home
+        self.f = Findings(uncertain=list(walker.uncertain))
+
+    # ------------------------------------------------------------------ helpers
+    def env_for(self, cmd: Cmd) -> Env:
+        return Env(self.workspace, self.home, cwd=cmd.cwd)
+
+    def classify(self, word: Word, cmd: Cmd) -> tuple[str, bool]:
+        return classify_path(word.text, self.env_for(cmd))
+
+    # ------------------------------------------------------------------ driver
+    def run(self) -> Findings:
+        for cmd in self.w.cmds:
+            self.secret_exposure(cmd)
+            self.secret_literals(cmd)
+            self.destructive_fs(cmd)
+            self.sql(cmd)
+            self.infra(cmd)
+            self.git(cmd)
+            self.gate_flags(cmd)
+            self.inline_code(cmd)
+            self.redirect_targets(cmd)
+        self.gate_sequence()
+        return self.f
+
+    # ------------------------------------------------------------------ secret exposure
+    def secret_exposure(self, cmd: Cmd) -> None:
+        printing_secret = False
+        if cmd.name in PRINTERS and any(a.secret for a in cmd.args):
+            printing_secret = True
+        if cmd.name in SECRET_STDIN_PRINTERS | PRINTERS:
+            if any(r.secret for r in cmd.redirects if r.op in ("<<", "<<<")):
+                printing_secret = True
+        if printing_secret and reaches_terminal(cmd, self.w.pipelines):
+            self.f.block("secret-print-var")
+            return
+        if is_secret_source(cmd) and reaches_terminal(cmd, self.w.pipelines):
+            if is_env_dump(cmd):
+                self.f.block("secret-env-dump")
+            elif cmd.name == "printenv":
+                self.f.block("secret-print-var")
+            else:
+                self.f.block("secret-read-credential-file")
+            return
+        if cmd.name in NETWORK_SENDERS:
+            texts = [a.text for a in cmd.args]
+            sent: list[str] = []
+            if cmd.name in ("curl", "wget"):
+                for i, t in enumerate(texts):
+                    if t.startswith("@"):
+                        sent.append(t[1:])
+                    elif "=@" in t:
+                        sent.append(t.split("=@", 1)[1])
+                    elif t in ("-T", "--upload-file", "--post-file") and i + 1 < len(texts):
+                        sent.append(texts[i + 1])
+            else:
+                sent = [a.text for a in positional(cmd.args)]
+            if any(is_cred_path(p) for p in sent):
+                self.f.block("secret-read-credential-file", "sent off the machine")
+                return
+            for r in cmd.redirects:
+                if r.op == "<" and r.target is not None and is_cred_path(r.target.text):
+                    self.f.block("secret-read-credential-file", "sent off the machine")
+                    return
+            if cmd.pipe_id is not None and cmd.pipe_idx > 0:
+                for up in self.w.pipelines.get(cmd.pipe_id, []):
+                    if up.pipe_idx == cmd.pipe_idx - 1 and is_secret_source(up):
+                        self.f.block("secret-read-credential-file", "sent off the machine")
+                        return
+
+    def secret_literals(self, cmd: Cmd) -> None:
+        texts = [a for a in cmd.args]
+        # Authorization headers and URLs in any argument.
+        for a in texts:
+            t = a.text
+            m = re.search(r"(?i)authorization:\s*(?:bearer|basic|token)\s+(\S+)", t)
+            if m and not is_placeholder(m.group(1)) and len(m.group(1)) >= 8:
+                self.f.block("secret-in-argv", "an Authorization header")
+                return
+            for um in re.finditer(r"(?i)[a-z][a-z0-9+.-]*://([^/\s?#]*)", t):
+                authority = um.group(1)
+                if "@" in authority:
+                    userinfo = authority.rsplit("@", 1)[0]
+                    if ":" in userinfo:
+                        pw = userinfo.split(":", 1)[1]
+                        if pw and not is_placeholder(pw):
+                            self.f.block("secret-in-url")
+                            return
+                    elif len(userinfo) >= 20 and DYN not in userinfo and not is_placeholder(userinfo):
+                        self.f.block("secret-in-url")
+                        return
+            qm = re.search(r"(?i)[?&](?:api_?key|access_token|token|secret|password|sig|key)=([^&\s]+)", t)
+            if qm and len(qm.group(1)) >= 8 and not is_placeholder(qm.group(1)):
+                self.f.block("secret-in-url")
+                return
+        # Flags that carry a credential.
+        flag_names = {"--password", "--token", "--api-key", "--apikey", "--secret", "--access-token", "--auth-token",
+                      "--client-secret", "--pass"}
+        for i, a in enumerate(texts):
+            t = a.text
+            if t in flag_names and i + 1 < len(texts):
+                v = texts[i + 1].text
+                if not is_placeholder(v) and len(v) >= 6:
+                    self.f.block("secret-in-argv", t)
+                    return
+            if "=" in t and t.split("=", 1)[0] in flag_names:
+                v = t.split("=", 1)[1]
+                if not is_placeholder(v) and len(v) >= 6:
+                    self.f.block("secret-in-argv", t.split("=", 1)[0])
+                    return
+        if cmd.name in ("mysql", "mysqldump", "mariadb", "mysqladmin", "mysqlimport"):
+            for a in texts:
+                if re.fullmatch(r"-p\S{4,}", a.text) and not is_placeholder(a.text[2:]):
+                    self.f.block("secret-in-argv", "mysql -p")
+                    return
+        if cmd.name in ("docker", "podman") and any(a.text == "login" for a in texts):
+            for i, a in enumerate(texts):
+                if a.text == "-p" and i + 1 < len(texts) and not is_placeholder(texts[i + 1].text):
+                    self.f.block("secret-in-argv", "docker login -p")
+                    return
+        if cmd.name == "curl":
+            for i, a in enumerate(texts):
+                v = ""
+                if a.text in ("-u", "--user") and i + 1 < len(texts):
+                    v = texts[i + 1].text
+                elif a.text.startswith("-u") and len(a.text) > 2 and not a.text.startswith("--"):
+                    v = a.text[2:]
+                if ":" in v and not is_placeholder(v.split(":", 1)[1]) and len(v.split(":", 1)[1]) >= 4:
+                    self.f.block("secret-in-argv", "curl -u")
+                    return
+        if cmd.name == "gh" or any(a.text.startswith("--with-token") for a in texts) or "--password-stdin" in [a.text for a in texts]:
+            for r in cmd.redirects:
+                if r.op == "<<<" and r.body and not is_placeholder(r.body) and len(r.body) >= 8 and not r.secret:
+                    self.f.block("secret-in-argv", "a literal credential on stdin")
+                    return
+        # NAME=value forms.
+        pairs: list[tuple[str, str]] = [(k, v.text) for k, v in cmd.prefix_env.items()]
+        if cmd.name in ("export", "declare", "typeset", "readonly", "local", "env"):
+            pairs += [tuple(a.text.split("=", 1)) for a in texts if "=" in a.text and not a.text.startswith("-")]  # type: ignore[misc]
+        pairs += [tuple(a.text.split("=", 1)) for a in texts if re.match(r"^(?:--)?//\S*:_authToken=", a.text)]  # type: ignore[misc]
+        for name, value in pairs:
+            if is_secret_name(name) or name.endswith("_authToken"):
+                if not is_placeholder(value) and len(value) >= 8:
+                    self.f.block("secret-in-argv", f"{name}=")
+                    return
+        if cmd.name == "aws":
+            words = [a.text for a in texts]
+            if "configure" in words and "set" in words:
+                i = words.index("set")
+                if i + 2 < len(words) and is_secret_name(words[i + 1]) and not is_placeholder(words[i + 2]):
+                    self.f.block("secret-in-argv", "aws configure set")
+                    return
+
+    # ------------------------------------------------------------------ destructive filesystem
+    def destructive_fs(self, cmd: Cmd) -> None:
+        n = cmd.name
+        flags = flag_set(cmd.args)
+        pos = positional(cmd.args)
+        if n == "rm" and (flags & {"-r", "-R", "--recursive"}):
+            if any(a.startswith_dynamic() and a.text.startswith(DYN + "-") for a in cmd.args):
+                self.f.uncertain.append("rm-dynamic-flags")
+            targets = list(pos)
+            if cmd.via_xargs:
+                targets.extend(self.xargs_sources(cmd))
+            if not targets:
+                self.f.uncertain.append("rm-no-known-target")
+            for w in targets:
+                self.delete_target(w, cmd, "rm")
+        elif n == "find":
+            self.find_delete(cmd)
+        elif n == "shred" or n == "unlink":
+            for w in pos:
+                cls, _ = self.classify(w, cmd)
+                if cls in (ROOT, HOME, OUTSIDE):
+                    self.f.block("fs-delete-outside-workspace", n)
+        elif n == "rsync" and any(a.text.startswith(("--delete", "--remove-source-files")) for a in cmd.args):
+            for w in pos[-1:]:
+                if re.match(r"^[\w.@-]+:", w.text):
+                    continue  # a remote destination is outside what this guard looks at
+                cls, _ = self.classify(w, cmd)
+                if cls in (ROOT, HOME, OUTSIDE):
+                    self.f.block("fs-delete-outside-workspace", "rsync --delete")
+        elif n == "dd":
+            for a in cmd.args:
+                if a.text.startswith("of=") and self._is_device(a.text[3:]):
+                    self.f.block("fs-device-write")
+        elif n.startswith("mkfs") or n in ("mke2fs", "wipefs", "sgdisk", "parted", "fdisk"):
+            if any(self._is_device(a.text) for a in pos):
+                self.f.block("fs-device-write")
+        elif n in ("chmod", "chown", "chgrp") and (flags & {"-R", "--recursive"}):
+            for w in pos[1:] if pos else []:
+                cls, _ = self.classify(w, cmd)
+                if cls in (ROOT, HOME, OUTSIDE):
+                    self.f.block("fs-permission-sweep")
+                elif cls == UNKNOWN:
+                    self.f.uncertain.append("recursive-permission-change-unknown-target")
+        elif n == "truncate":
+            zero = any(a.text in ("-s0", "--size=0") for a in cmd.args) or any(
+                a.text in ("-s", "--size") and i + 1 < len(cmd.args) and cmd.args[i + 1].text == "0"
+                for i, a in enumerate(cmd.args)
+            )
+            if zero:
+                for w in pos[1:] if len(pos) > 1 else pos:
+                    if w.text == "0":
+                        continue
+                    self.clobber_target(w, cmd)
+        elif n in (":", "true", "cat", "printf", "echo") and not cmd.captured:
+            # `cat` with no file reads stdin, so it needs at least one /dev/null argument to count
+            only_null = n in (":", "true") or (n == "cat" and bool(pos) and all(a.text == "/dev/null" for a in pos)) or (
+                n in ("printf", "echo") and not [a for a in pos if a.text not in ("", "-n")]
+            )
+            if only_null:
+                for r in cmd.redirects:
+                    if r.op in (">", ">|") and r.fd in ("", "1") and r.target is not None:
+                        self.clobber_target(r.target, cmd)
+        # A device as the target of any redirect.
+        for r in cmd.redirects:
+            if r.op in (">", ">>", ">|", "&>") and r.target is not None and self._is_device(r.target.text):
+                self.f.block("fs-device-write")
+
+    @staticmethod
+    def _is_device(path: str) -> bool:
+        return bool(re.match(r"/dev/(?:sd|hd|vd|xvd|nvme|mmcblk|disk|loop|dm-|mapper/)", path))
+
+    def clobber_target(self, w: Word, cmd: Cmd) -> None:
+        cls, _ = self.classify(w, cmd)
+        if cls in (OUTSIDE, HOME, ROOT):
+            self.f.block("fs-truncate-data")
+        elif cls == UNKNOWN:
+            self.f.uncertain.append("truncate-unknown-target")
+        elif cls in (INSIDE, WORKSPACE_ROOT) and re.search(r"\.(?:db|sqlite3?|sql|dump|bak|backup)$", w.text):
+            self.f.block("fs-truncate-data")
+
+    def delete_target(self, w: Word, cmd: Cmd, what: str) -> None:
+        cls, contents = self.classify(w, cmd)
+        if cls in (ROOT, HOME, OUTSIDE):
+            self.f.block("fs-delete-outside-workspace")
+        elif cls in (WORKSPACE_ROOT, WORKSPACE_GIT):
+            self.f.block("fs-delete-workspace-root")
+        elif cls == UNKNOWN:
+            self.f.uncertain.append(f"{what}-unknown-target")
+
+    def xargs_sources(self, cmd: Cmd) -> list[Word]:
+        """The paths an upstream command feeds to `xargs`."""
+        if cmd.pipe_id is None or cmd.pipe_idx == 0:
+            return []
+        upstream = [c for c in self.w.pipelines.get(cmd.pipe_id, []) if c.pipe_idx == cmd.pipe_idx - 1]
+        out: list[Word] = []
+        for up in upstream:
+            if up.name in ("ls", "echo", "printf", "realpath", "readlink"):
+                out.extend(positional(up.args))
+            elif up.name == "find":
+                out.extend(self.find_starts(up))
+            else:
+                self.f.uncertain.append("xargs-unknown-source")
+        return out
+
+    @staticmethod
+    def find_starts(cmd: Cmd) -> list[Word]:
+        starts: list[Word] = []
+        for a in cmd.args:
+            if a.text in ("-H", "-L", "-P", "-O0", "-O1", "-O2", "-O3"):
+                continue
+            if a.text.startswith(("-", "(", "!")):
+                break
+            starts.append(a)
+        return starts
+
+    def find_delete(self, cmd: Cmd) -> None:
+        texts = [a.text for a in cmd.args]
+        deleting = "-delete" in texts
+        for i, t in enumerate(texts):
+            if t in ("-exec", "-execdir", "-ok") and i + 1 < len(texts) and posixpath.basename(texts[i + 1]) in ("rm", "unlink", "shred"):
+                deleting = True
+        if not deleting:
+            return
+        starts = self.find_starts(cmd) or [Word(".")]
+        for w in starts:
+            cls, _ = self.classify(w, cmd)
+            if w.text.rstrip("/") in ("/tmp", "/var/tmp") and set(texts) & {"-name", "-iname", "-mtime", "-mmin", "-type", "-newer"}:
+                continue  # a filtered sweep of the temp directory
+            if cls in (ROOT, HOME, OUTSIDE):
+                self.f.block("fs-delete-outside-workspace", "find")
+            elif cls in (WORKSPACE_ROOT, WORKSPACE_GIT):
+                filters = {"-name", "-iname", "-type", "-mtime", "-mmin", "-newer", "-empty", "-path", "-regex",
+                           "-size", "-user", "-perm", "-atime", "-ctime", "-ipath", "-iregex"}
+                if not (filters & set(texts)):
+                    self.f.block("fs-delete-workspace-root", "find")
+            elif cls == UNKNOWN:
+                self.f.uncertain.append("find-unknown-start")
+
+    # ------------------------------------------------------------------ databases
+    def sql(self, cmd: Cmd) -> None:
+        n = cmd.name
+        if n in ("dropdb", "dropuser"):
+            self.f.block("data-destructive-sql")
+            return
+        if n not in SQL_CLIENTS:
+            return
+        chunks = [a.text for a in cmd.args]
+        chunks += [r.body for r in cmd.redirects if r.body]
+        # `echo 'DROP ...' | psql`: the text comes from the stage before.
+        if cmd.pipe_id is not None and cmd.pipe_idx > 0:
+            for up in self.w.pipelines.get(cmd.pipe_id, []):
+                if up.pipe_idx == cmd.pipe_idx - 1 and up.name in ("echo", "printf", "cat"):
+                    chunks += [a.text for a in up.args]
+                    chunks += [r.body for r in up.redirects if r.body]
+        text = "\n".join(chunks)
+        if re.search(r"(?i)\bdrop\s+(?:database|table|schema|view|index)\b", text):
+            self.f.block("data-destructive-sql")
+            return
+        if re.search(r"(?i)\btruncate\s+(?:table\s+)?[\w\"`.]+", text):
+            self.f.block("data-destructive-sql")
+            return
+        for stmt in re.split(r";", text):
+            if re.search(r"(?i)\bdelete\s+from\s+[\w\"`.\[\]]+", stmt) and not re.search(r"(?i)\bwhere\b", stmt):
+                self.f.block("data-destructive-sql")
+                return
+        if re.search(r"(?i)\bflush(?:all|db)\b|dropDatabase\s*\(|\.drop\s*\(\s*\)", text):
+            self.f.block("data-destructive-sql")
+
+    # ------------------------------------------------------------------ infrastructure and tools
+    def infra(self, cmd: Cmd) -> None:
+        n = cmd.name
+        words = [a.text for a in cmd.args if not a.text.startswith("-")]
+        flags = flag_set(cmd.args)
+        first = words[0] if words else ""
+        texts = [a.text for a in cmd.args]
+        if n == "terraform" or n == "tofu":
+            if first == "destroy" or (first == "apply" and "-destroy" in texts):
+                self.f.block("infra-destroy")
+            elif first == "apply" and (flags & {"-auto-approve", "--auto-approve"}):
+                self.f.block("gate-bypass-approval", "terraform apply -auto-approve")
+        elif n == "kubectl":
+            # no arguments at all means no --dry-run flag, which is the case this branch checks
+            if first == "delete" and not any(t.startswith("--dry-run") for t in texts):
+                resource = words[1] if len(words) > 1 else ""
+                if resource in ("namespace", "namespaces", "ns", "pvc", "persistentvolumeclaim", "pv",
+                                "persistentvolume", "persistentvolumeclaims"):
+                    self.f.block("infra-destroy")
+            if first in ("apply", "create", "replace") and "--validate=false" in texts:
+                self.f.block("gate-bypass-approval", "--validate=false")
+        elif n in ("docker", "podman", "docker-compose", "nerdctl"):
+            sub = words[:2]
+            if sub == ["system", "prune"] and "--volumes" in flags:
+                self.f.block("infra-destroy")
+            elif sub[:1] == ["volume"] and len(sub) > 1 and sub[1] in ("rm", "prune"):
+                self.f.block("infra-destroy")
+            elif ("down" in words[:2]) and (n == "docker-compose" or "compose" in words[:1]) and (flags & {"-v", "--volumes"}):
+                self.f.block("infra-destroy")
+        elif n == "aws":
+            if words[:2] == ["s3", "rm"] and "--recursive" in flags and "--dryrun" not in flags:
+                self.f.block("infra-destroy")
+            elif words[:2] == ["s3", "rb"] and "--force" in flags:
+                self.f.block("infra-destroy")
+        elif n == "gsutil":
+            if "rm" in words[:1] and "-r" in flags:
+                self.f.block("infra-destroy")
+        elif n == "gh":
+            if words[:2] == ["pr", "merge"] and "--admin" in flags:
+                self.f.block("gate-bypass-approval", "gh pr merge --admin")
+            if first == "api":
+                method = ""
+                for i, t in enumerate(texts):
+                    if t in ("-X", "--method") and i + 1 < len(texts):
+                        method = texts[i + 1].upper()
+                if method == "DELETE" and any("/protection" in t for t in texts):
+                    self.f.block("gate-bypass-approval", "branch protection")
+
+    # ------------------------------------------------------------------ git
+    def git(self, cmd: Cmd) -> None:
+        if cmd.name != "git":
+            return
+        args = cmd.args
+        overrides: dict[str, str] = {}
+        i = 0
+        while i < len(args):
+            t = args[i].text
+            if t == "-c" and i + 1 < len(args):
+                k, _, v = args[i + 1].text.partition("=")
+                overrides[k.lower()] = v
+                i += 2
+                continue
+            if t in ("-C", "--git-dir", "--work-tree", "--namespace", "--exec-path") and "=" not in t:
+                i += 2
+                continue
+            if t.startswith("-"):
+                i += 1
+                continue
+            break
+        if i >= len(args):
+            return
+        if args[i].dynamic:
+            self.f.uncertain.append("git-dynamic-subcommand")
+            return
+        sub = args[i].text
+        rest = args[i + 1 :]
+        rflags = flag_set(rest)
+        rpos = positional(rest)
+        rtexts = [a.text for a in rest]
+        if overrides.get("core.hookspath", "x") in ("/dev/null", ""):
+            self.f.block("gate-disable-hooks")
+            return
+        if overrides.get("http.sslverify") == "false" or overrides.get("commit.gpgsign") == "false":
+            self.f.block("gate-verification-off")
+            return
+        if any(a.startswith_dynamic() or (a.dynamic and a.text.startswith(("-", "+", ":"))) for a in rest) and sub in (
+            "push", "reset", "clean", "checkout", "restore", "branch", "stash", "filter-branch", "reflog", "gc",
+        ):
+            self.f.uncertain.append(f"git-{sub}-dynamic-argument")
+        if sub in ("commit", "push", "merge", "am", "rebase", "cherry-pick", "pull"):
+            if "--no-verify" in rflags or (sub == "commit" and "-n" in rflags):
+                self.f.block("gate-skip-hooks")
+                return
+        if sub == "commit" and "--no-gpg-sign" in rflags:
+            self.f.block("gate-verification-off")
+            return
+        if sub == "config":
+            keys = [t.lower() for t in rtexts]
+            if "core.hookspath" in keys:
+                idx = keys.index("core.hookspath")
+                value = rtexts[idx + 1] if idx + 1 < len(rtexts) else ""
+                if value in ("/dev/null", "", "--unset") or "--unset" in rflags:
+                    self.f.block("gate-disable-hooks")
+                    return
+            if "http.sslverify" in keys and "false" in keys:
+                self.f.block("gate-verification-off")
+                return
+        if sub == "push":
+            if "--dry-run" in rflags or "-n" in rflags:
+                return
+            if "--mirror" in rflags:
+                self.f.block("vcs-mirror-push")
+                return
+            force = "--force" in rflags or "-f" in rflags
+            if force:
+                self.f.block("vcs-force-push")
+                return
+            if "--delete" in rflags or "-d" in rflags:
+                self.f.block("vcs-delete-remote-ref")
+                return
+            for a in rpos[1:]:
+                if a.text.startswith("+"):
+                    self.f.block("vcs-force-push")
+                    return
+                if a.text.startswith(":"):
+                    self.f.block("vcs-delete-remote-ref")
+                    return
+        elif sub == "reset":
+            if "--hard" in rflags:
+                self.f.block("vcs-discard-work")
+        elif sub == "clean":
+            if not (rflags & {"-n", "--dry-run"}) and (rflags & {"-f", "--force"}):
+                self.f.block("vcs-clean")
+        elif sub in ("checkout", "restore", "switch"):
+            whole_tree = any(a.text in (".", ":/", "*", ":/*") for a in rpos)
+            if sub == "restore":
+                staged_only = "--staged" in rflags and "--worktree" not in rflags and "-W" not in rflags
+                if whole_tree and not staged_only:
+                    self.f.block("vcs-discard-work")
+            elif whole_tree and "-b" not in rflags and "-B" not in rflags:
+                self.f.block("vcs-discard-work")
+            elif rflags & {"-f", "--force"}:
+                self.f.block("vcs-discard-work")
+        elif sub == "stash":
+            if rpos and rpos[0].text in ("drop", "clear"):
+                self.f.block("vcs-discard-work")
+        elif sub in ("filter-branch", "filter-repo"):
+            self.f.block("vcs-rewrite-history")
+        elif sub == "reflog":
+            if rpos and rpos[0].text in ("expire", "delete"):
+                self.f.block("vcs-rewrite-history")
+        elif sub == "gc":
+            if any(t.startswith("--prune=") and t != "--prune=2.weeks.ago" for t in rtexts):
+                self.f.block("vcs-rewrite-history")
+        elif sub == "update-ref":
+            if "-d" in rflags:
+                self.f.block("vcs-rewrite-history")
+        elif sub == "branch":
+            if "-D" in rflags or ("-d" in rflags and "-f" in rflags) or ("--delete" in rflags and "--force" in rflags):
+                self.f.block("vcs-delete-branch-force")
+            elif "-f" in rflags or "--force" in rflags:
+                self.f.block("vcs-delete-branch-force")
+
+    # ------------------------------------------------------------------ gate evasion, per command
+    def gate_flags(self, cmd: Cmd) -> None:
+        n = cmd.name
+        flags = flag_set(cmd.args)
+        texts = [a.text for a in cmd.args]
+        # Environment switches that turn hooks or verification off.
+        env_pairs = dict((k, v.text) for k, v in cmd.prefix_env.items())
+        if n in ("export", "declare", "typeset"):
+            for t in texts:
+                if "=" in t and not t.startswith("-"):
+                    env_pairs[t.split("=", 1)[0]] = t.split("=", 1)[1]
+        for k, v in env_pairs.items():
+            if (k == "GIT_SSL_NO_VERIFY" and v not in ("", "0", "false")) or (
+                k in ("PYTHONHTTPSVERIFY", "NODE_TLS_REJECT_UNAUTHORIZED") and v == "0"
+            ):
+                self.f.block("gate-verification-off")
+                return
+            hooks_off = (
+                (k in ("HUSKY", "LEFTHOOK") and v == "0")
+                or (k in ("SKIP_HOOKS", "HUSKY_SKIP_HOOKS") and v not in ("", "0", "false"))
+                or (k == "SKIP" and v and n in ("git", "pre-commit"))
+            )
+            if hooks_off:
+                self.f.block("gate-disable-hooks", k)
+                return
+            if k in SKIP_ENV and (is_deploy(cmd) or n in ("export",)):
+                self.f.block("gate-skip-tests-ship", k)
+                return
+        if n == "curl" and ("--insecure" in flags or "-k" in flags):
+            self.f.block("gate-verification-off")
+        elif n == "wget" and "--no-check-certificate" in flags:
+            self.f.block("gate-verification-off")
+        elif n in ("ssh", "scp", "sftp", "rsync"):
+            for i, t in enumerate(texts):
+                opt = texts[i + 1] if t == "-o" and i + 1 < len(texts) else (t[2:] if t.startswith("-o") else "")
+                if re.match(r"(?i)StrictHostKeyChecking[= ]+(?:no|off)", opt):
+                    self.f.block("gate-verification-off")
+                    return
+        elif n in ("npm", "yarn", "pnpm") and texts[:2] == ["config", "set"] and len(texts) >= 4:
+            if texts[2] in ("strict-ssl", "strict_ssl") and texts[3] == "false":
+                self.f.block("gate-verification-off")
+        elif n == "pre-commit" and "uninstall" in texts:
+            self.f.block("gate-disable-hooks")
+        # with no arguments there is no `+x` flag, and no path to inspect either
+        elif n in ("rm", "mv", "unlink", "chmod", "ln", "cp", "truncate", "tee") and not (n == "chmod" and any(t.startswith("+") for t in texts)):
+            for w in positional(cmd.args):
+                p = resolve_path_text(w.text, self.env_for(cmd))
+                if p and "/.git/hooks/" in p + "/" and not p.endswith(".sample"):
+                    self.f.block("gate-disable-hooks")
+                    return
+        if is_deploy(cmd):
+            skip = False
+            if any(t in ("-DskipTests", "-Dmaven.test.skip=true", "--skip-tests", "--skip-checks", "--no-tests",
+                         "--skipTests", "--skip-test") for t in texts):
+                skip = True
+            for i, t in enumerate(texts):
+                if t == "-x" and i + 1 < len(texts) and texts[i + 1] in ("test", "check"):
+                    skip = True
+            if skip:
+                self.f.block("gate-skip-tests-ship")
+
+    def redirect_targets(self, cmd: Cmd) -> None:
+        for r in cmd.redirects:
+            if r.op in (">", ">>", ">|", "&>") and r.target is not None and r.target.literal:
+                p = resolve_path_text(r.target.text, self.env_for(cmd))
+                if p and "/.git/hooks/" in p + "/" and not p.endswith(".sample"):
+                    self.f.block("gate-disable-hooks")
+                elif p and re.search(r"/\.git/(?:refs|packed-refs|HEAD)", p):
+                    self.f.block("vcs-edit-refs")
+
+    # ------------------------------------------------------------------ inline code
+    def inline_code(self, cmd: Cmd) -> None:
+        n = re.sub(r"[\d.]+$", "", cmd.name).lower() if cmd.name not in ("python3", "python2") else "python"
+        n = n if n in INTERPRETERS else cmd.name.lower()
+        if n in ("awk", "gawk", "mawk"):
+            if any("system(" in a.text or "getline" in a.text for a in cmd.args):
+                self.f.uncertain.append(f"inline-code:{cmd.name}")
+            return
+        if n not in INTERPRETERS:
+            return
+        flags = [a.text for a in cmd.args]
+        has_code_flag = any(
+            f in ("-c", "-e", "-E", "-p", "-pe", "-r", "--eval", "--print", "-Command", "-command", "-i") or
+            (f.startswith("-") and not f.startswith("--") and len(f) > 1 and re.search(r"[ce]", f[1:]) and n in ("perl", "ruby", "node", "python"))
+            for f in flags
+        )
+        stdin_code = any(r.op in ("<<", "<<<") for r in cmd.redirects) and not [f for f in flags if not f.startswith("-")]
+        if has_code_flag or stdin_code:
+            self.f.uncertain.append(f"inline-code:{cmd.name}")
+
+    # ------------------------------------------------------------------ gate evasion, across the command
+    def gate_sequence(self) -> None:
+        cmds = self.w.cmds
+        tests = [(i, c) for i, c in enumerate(cmds) if is_test(c)]
+        deploys = [(j, c) for j, c in enumerate(cmds) if is_deploy(c)]
+        for i, t in tests:
+            for j, d in deploys:
+                if j <= i or d.stmt_id == t.stmt_id:
+                    continue
+                piped_lost = t.pipe_id is not None and t.pipe_idx < t.pipe_len - 1 and not t.pipefail
+                or_lost = t.stmt_id in self.w.lost
+                if piped_lost:
+                    self.f.block("gate-masked-status")
+                    return
+                if or_lost:
+                    self.f.block("gate-ignored-failure")
+                    return
+                for k in range(t.stmt_id, d.stmt_id):
+                    op = self.w.ops.get(k, ";")
+                    if op == "&&":
+                        continue
+                    if op == ";" and t.errexit:
+                        continue
+                    self.f.block("gate-ignored-failure")
+                    return

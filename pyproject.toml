@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "coding-agent-guard-bench"
+version = "0.1.0"
+description = "Three pre-command guards for coding agents (regular expressions, a shell-aware parser, the parser plus a model second opinion) and a labelled benchmark that measures each one, including on commands a model rewrote to change their form while keeping their effect."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "Plerity, Inc." }]
+requires-python = ">=3.11"
+keywords = ["coding-agents", "hooks", "guardrails", "shell", "benchmark", "evaluation", "security"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Quality Assurance",
+    "Typing :: Typed",
+]
+# The shell parser is pinned exactly: the guard's behaviour is defined by the
+# grammar version, and the benchmark numbers are only comparable against it.
+dependencies = [
+    "tree-sitter==0.27.0",
+    "tree-sitter-bash==0.25.1",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.scripts]
+guard-bench = "guard_bench.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/Plerity/coding-agent-guard-bench"
+Issues = "https://github.com/Plerity/coding-agent-guard-bench/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+guard_bench = ["py.typed", "data/corpus/*.jsonl", "data/recorded/*.jsonl", "data/*.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
