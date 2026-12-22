@@ -1,5 +1,9 @@
 # coding-agent-guard-bench
 
+- **What it is for:** Measuring checks that run before a coding agent's shell command, including on commands that a model rewrote to keep their effect in a new form.
+- **Who would use it:** Developers who put a pre-command hook in front of a coding agent and want to know what it misses and what it wrongly stops.
+- **Headline result:** On the author's labelled synthetic commands, as benchmarked, rephrased ones got past the regular-expression guard far more often than past the shell-aware parser. Also blocking what the parser cannot settle catches more of them, at the cost of wrongly blocking some ordinary commands. Later independent reads found further commands that got past the parser, so read these as benchmark figures, not a coverage claim. It is a check for ordinary mistakes, not a security boundary.
+
 Pre-command guards for coding agents (regular expressions, a shell-aware parser, and the parser with a model's second
 opinion), and a labelled benchmark that measures each one, including on commands that a model rewrote to change
 their form while keeping their effect. Python 3.11 or newer. The one runtime dependency is a pinned bash grammar (`tree-sitter`, `tree-sitter-bash`).
